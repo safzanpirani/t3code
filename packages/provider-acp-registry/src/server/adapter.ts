@@ -184,9 +184,12 @@ function makeAcpRegistryRuntime(
     });
 }
 
-const isHermes = (
+const sendsBackgroundReplies = (
   initializeResult: AcpSessionRuntime.AcpSessionRuntimeStartResult["initializeResult"],
-) => initializeResult.agentInfo?.name === "hermes-agent";
+) => {
+  const name = initializeResult.agentInfo?.name;
+  return name === "hermes-agent" || name === "@factory/cli";
+};
 
 export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(function* (
   options: AcpRegistryAdapterV2Options,
@@ -314,14 +317,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           extractSubagentSessionEvent: extractClaudeSubagentSessionEvent,
         }
       : {}),
-    // Hermes replies on the root session when a background process it started exits; no
-    // prompt response follows, so the continuation ends on the deferred-finalize debounce.
-    // Hermes is not in the public registry and may run through a wrapper, so only its
-    // initialize reply identifies it. agy does the same and is known by its command.
+    // These agents can reply after session/prompt returns. Use the ACP identity as well
+    // as the configured provider so local launchers do not need to impersonate another agent.
     enablePostSettleContinuation: (initializeResult) =>
-      isAntigravityCli || isHermes(initializeResult),
+      isAntigravityCli || isDroid || sendsBackgroundReplies(initializeResult),
     deferFinalizeForBackgroundWork: (initializeResult) =>
-      isAntigravityCli || isHermes(initializeResult),
+      isAntigravityCli || isDroid || sendsBackgroundReplies(initializeResult),
     ...(isDevin
       ? {
           clientCapabilitiesMeta: {

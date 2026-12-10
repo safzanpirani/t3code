@@ -2251,13 +2251,32 @@ describe("AcpRegistryAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  // regression: #38599 Hermes replies on its own when a background process it started exits
-  it.effect.each([{ launch: "a wrapper", commandPath: "node", commandArgs: ["hermes-acp.mjs"] }])(
-    "does not drop Hermes' reply after a background process finishes ($launch)",
-    (launch) =>
+  // Hermes and Factory Droid send autonomous replies on the root session.
+  it.effect.each([
+    {
+      launch: "Hermes wrapper",
+      settings: { source: "local", commandPath: "node", commandArgs: ["hermes-acp.mjs"] },
+      agentInfo: { name: "hermes-agent", version: "0.23.1" },
+      backgroundTool: null,
+    },
+    {
+      launch: "Droid registry Task",
+      settings: "factory-droid",
+      agentInfo: undefined,
+      backgroundTool: "Task",
+    },
+    {
+      launch: "Droid local wrapper Execute",
+      settings: { source: "local", commandPath: "/local/bin/droid-acp-t3", commandArgs: [] },
+      agentInfo: { name: "@factory/cli", version: "1.30.0" },
+      backgroundTool: "Execute",
+    },
+  ])(
+    "does not drop a reply after background work finishes ($launch)",
+    ({ settings, agentInfo, backgroundTool }) =>
       Effect.gen(function* () {
         const gate = makeProviderReplayGate(["process-exit"]);
-        const sessionId = "hermes-session";
+        const sessionId = "background-work-session";
         const update = (sessionUpdate: Record<string, unknown>) =>
           claudeFrames.update(sessionId, sessionUpdate);
         const session = yield* openClaudeReplaySession(
@@ -2273,7 +2292,7 @@ describe("AcpRegistryAdapterV2", () => {
                 method: "initialize",
                 result: {
                   protocolVersion: 1,
-                  agentInfo: { name: "hermes-agent", version: "0.23.1" },
+                  ...(agentInfo === undefined ? {} : { agentInfo }),
                   agentCapabilities: { loadSession: true },
                   authMethods: [],
                 },
@@ -2291,6 +2310,17 @@ describe("AcpRegistryAdapterV2", () => {
               type: "expect_outbound",
               frame: { kind: "request", method: "session/prompt", params: "<any>" },
             },
+            ...(backgroundTool === null
+              ? []
+              : [
+                  update({
+                    sessionUpdate: "tool_call",
+                    toolCallId: "background-tool",
+                    title: backgroundTool,
+                    kind: backgroundTool === "Execute" ? "execute" : "other",
+                    status: backgroundTool === "Execute" ? "completed" : "in_progress",
+                  }),
+                ]),
             update({
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: "Started it in the background." },
@@ -2303,30 +2333,43 @@ describe("AcpRegistryAdapterV2", () => {
                 result: { stopReason: "end_turn" },
               },
             },
+            ...(backgroundTool === "Task"
+              ? [
+                  {
+                    ...update({
+                      sessionUpdate: "tool_call_update",
+                      toolCallId: "background-tool",
+                      status: "completed",
+                      rawOutput: { text: "Background task report" },
+                    }),
+                    label: "process-exit",
+                  },
+                ]
+              : []),
             {
               ...update({
                 sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: "The background command printed DONE" },
+                content: { type: "text", text: "Background work finished: DONE" },
               }),
-              label: "process-exit",
+              ...(backgroundTool === "Task" ? {} : { label: "process-exit" }),
             },
             update({ sessionUpdate: "session_info_update", title: "after completion reply" }),
           ],
           gate,
           true,
-          { source: "local", commandPath: launch.commandPath, commandArgs: launch.commandArgs },
+          settings,
         );
         yield* session.runtime.startTurn(session.turnInput(1));
         const foreground = yield* session.until((event) => event.type === "turn.terminal");
         assert.include(JSON.stringify(foreground.at(-1)), '"status":"completed"');
         gate.release("process-exit");
-        yield* Queue.take(session.offered);
         yield* session.throughMarker("after completion reply");
+        assert.lengthOf(session.offers, 1, "Late ACP output must request a continuation");
         yield* session.offers[0]!.dispatchIfCurrent!(Effect.void);
         yield* session.runtime.startTurn(session.turnInput(2, { continuation: true }));
         yield* TestClock.adjust("10 seconds");
         const continuation = yield* session.until((event) => event.type === "turn.terminal");
-        assert.include(JSON.stringify(continuation), "printed DONE");
+        assert.include(JSON.stringify(continuation), "Background work finished: DONE");
         assert.include(JSON.stringify(continuation.at(-1)), '"status":"completed"');
       }).pipe(Effect.provide(layerTest)),
   );
